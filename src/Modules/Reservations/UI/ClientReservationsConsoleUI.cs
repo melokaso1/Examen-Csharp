@@ -28,6 +28,9 @@ using sistema_gestor_de_tiquetes_aereos.Src.Modules.Users.Infrastructure.Entity;
 using sistema_gestor_de_tiquetes_aereos.Src.Modules.CabinTypes.Infrastructure.Entity;
 using sistema_gestor_de_tiquetes_aereos.Src.Modules.CabinConfiguration.Infrastructure.Entity;
 using sistema_gestor_de_tiquetes_aereos.Src.Modules.Persons.Infrastructure.Entity;
+using sistema_gestor_de_tiquetes_aereos.Src.Modules.Baggage.Infrastructure.Entity;
+using sistema_gestor_de_tiquetes_aereos.Src.Modules.BaggageTypes.Infrastructure.Entity;
+using sistema_gestor_de_tiquetes_aereos.Src.Modules.Passengers.Infrastructure.Entity;
 using System;
 using sistema_gestor_de_tiquetes_aereos.Src.Shared.Context;
 using sistema_gestor_de_tiquetes_aereos.Src.Shared.Helpers;
@@ -173,6 +176,7 @@ public sealed class ClientReservationsConsoleUI : IModuleUI
                 ("Crear reservación", () => Create().GetAwaiter().GetResult()),
                 ("Listar mis reservaciones", () => ListMine().GetAwaiter().GetResult()),
                 ("Check-in", () => Checkin().GetAwaiter().GetResult()),
+                ("Ver ticket / pase de abordar", () => ViewTickets().GetAwaiter().GetResult()),
                 ("Cancelar (por ID)", () => Cancel().GetAwaiter().GetResult()),
                 ("Volver", () => exit = true),
             };
@@ -831,14 +835,22 @@ public sealed class ClientReservationsConsoleUI : IModuleUI
                         d.FirstName,
                         d.LastName
                     );
-                    var passenger = await _createPassenger.ExecuteAsync(
-                        new CreatePassengerRequest(PersonId: personId, PassengerTypeId: passengerTypeId)
-                    );
+                    var existingPassengerId = await _ctx.Set<PassengerEntity>()
+                        .AsNoTracking()
+                        .Where(p => p.PersonId == personId)
+                        .Select(p => p.Id)
+                        .FirstOrDefaultAsync();
+
+                    var passengerId = existingPassengerId > 0
+                        ? existingPassengerId
+                        : (await _createPassenger.ExecuteAsync(
+                            new CreatePassengerRequest(PersonId: personId, PassengerTypeId: passengerTypeId)
+                        )).Id.Value;
 
                     await _createReservationPassenger.ExecuteAsync(
                         new CreateReservationPassengerRequest(
                             ReservationFlightId: bookingFlight.Id.Value,
-                            PassengerId: passenger.Id.Value,
+                            PassengerId: passengerId,
                             CabinTypeId: d.CabinTypeId
                         )
                     );
@@ -1219,6 +1231,55 @@ public sealed class ClientReservationsConsoleUI : IModuleUI
         SpectreUi.Pause();
     }
 
+    private async Task ViewTickets()
+    {
+        try
+        {
+            if (_auth.ClientId is null)
+                throw new InvalidOperationException("No tienes client_id.");
+
+            await ShowReservationCheckinTablesAsync(_auth.ClientId.Value);
+
+            SpectreUi.MarkupLineOrPlain(
+                "[green]Escribe el ID de reservación para ver sus tickets/pases.[/]",
+                "Escribe el ID de reservación para ver sus tickets/pases."
+            );
+
+            await RetryUntilValidAsync(async () =>
+            {
+                var reservationId = SpectreUi.PromptIntRequiredCancelable(
+                    "ID reservación",
+                    "0/c/cancelar para salir",
+                    min: 1
+                );
+
+                var owned = await _ctx.Set<ReservationEntity>()
+                    .AsNoTracking()
+                    .Where(r => r.Id == reservationId)
+                    .Select(r => r.ClientId)
+                    .FirstOrDefaultAsync();
+
+                if (owned != _auth.ClientId.Value)
+                    throw new InvalidOperationException("No puedes ver tickets de otra persona.");
+
+                await ShowTicketAfterCheckinAsync(reservationId);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            SpectreUi.MarkupLineOrPlain("[grey]Operación cancelada.[/]", "Operación cancelada.");
+        }
+        catch (Exception ex)
+        {
+            SpectreUi.MarkupLineOrPlain(
+                $"[red]Error:[/] {ExceptionFormatting.GetDiagnosticMessage(ex)}",
+                $"Error: {ExceptionFormatting.GetDiagnosticMessage(ex)}"
+            );
+        }
+
+        SpectreUi.Pause();
+    }
+
     private async Task<bool> HasReservationsAvailableForCheckinAsync(int clientId)
     {
         // Pendiente (1) o confirmada (2) con al menos un pasajero sin check-in aún.
@@ -1286,6 +1347,12 @@ public sealed class ClientReservationsConsoleUI : IModuleUI
             throw new InvalidOperationException("La reservación no tiene vuelos asociados.");
 
         await ShowCabinAvailabilityForFlightAsync(reservationFlights[0].FlightId);
+
+        var baggageTypes = await _ctx.Set<BaggageTypeEntity>()
+            .AsNoTracking()
+            .OrderBy(bt => bt.Id)
+            .Select(bt => new { bt.Id, bt.Name, bt.MaxWeightKg, bt.BasePrice })
+            .ToListAsync();
 
         var strategy = _ctx.Database.CreateExecutionStrategy();
         await strategy.ExecuteAsync(async () =>
@@ -1364,11 +1431,161 @@ public sealed class ClientReservationsConsoleUI : IModuleUI
 
                     _ctx.Set<CheckinEntity>().Add(checkin);
                     await _ctx.SaveChangesAsync();
+
+                    // Extras de equipaje (0..N items)
+                    if (baggageTypes.Count > 0)
+                    {
+                        var raw = SpectreUi.PromptOptionalCancelable(
+                            $"Extras de equipaje para ticket {ticket.Code} asiento {seat.SeatCode}",
+                            "Enter=sin extras | número=cuántas piezas"
+                        );
+
+                        if (!string.IsNullOrWhiteSpace(raw))
+                        {
+                            var pieces = int.Parse(raw);
+                            if (pieces < 0)
+                                pieces = 0;
+
+                            decimal totalWeight = 0m;
+                            var any = false;
+
+                            SpectreUi.ShowTable(
+                                "Tipos de equipaje",
+                                ["Id", "Nombre", "Max kg", "Precio base"],
+                                baggageTypes.Select(bt => (IReadOnlyList<string>)[
+                                    bt.Id.ToString(),
+                                    bt.Name ?? "-",
+                                    bt.MaxWeightKg.ToString("0.##"),
+                                    bt.BasePrice.ToString("0.00")
+                                ]).ToList()
+                            );
+
+                            for (var i = 0; i < pieces; i++)
+                            {
+                                var typeId = SpectreUi.PromptIntRequiredCancelable(
+                                    $"Tipo equipaje (pieza {i + 1}/{pieces})",
+                                    "0/c/cancelar para salir",
+                                    min: 1
+                                );
+
+                                var type = baggageTypes.FirstOrDefault(x => x.Id == typeId);
+                                if (type is null)
+                                    throw new InvalidOperationException("Tipo de equipaje inválido.");
+
+                                var weightStr = SpectreUi.PromptRequiredCancelable(
+                                    $"Peso (kg) (máx {type.MaxWeightKg:0.##})",
+                                    "0/c/cancelar para salir"
+                                );
+                                var weight = decimal.Parse(weightStr);
+                                if (weight <= 0)
+                                    throw new InvalidOperationException("El peso debe ser mayor que 0.");
+                                if (weight > type.MaxWeightKg)
+                                    throw new InvalidOperationException(
+                                        $"Peso excede el máximo del tipo seleccionado ({type.MaxWeightKg:0.##} kg)."
+                                    );
+
+                                _ctx.Set<BaggageEntity>().Add(new BaggageEntity
+                                {
+                                    CheckinId = checkin.Id,
+                                    BaggageTypeId = type.Id,
+                                    WeightKg = weight,
+                                    ChargedPrice = type.BasePrice
+                                });
+
+                                totalWeight += weight;
+                                any = true;
+                            }
+
+                            if (any)
+                            {
+                                checkin.HasCheckedBaggage = true;
+                                checkin.BaggageWeightKg = totalWeight;
+                                await _ctx.SaveChangesAsync();
+                            }
+                        }
+                    }
                 }
             }
 
             await tx.CommitAsync();
         });
+
+        await ShowTicketAfterCheckinAsync(reservationId);
+    }
+
+    private async Task ShowTicketAfterCheckinAsync(int reservationId)
+    {
+        var rows = await _ctx.Set<TicketEntity>()
+            .AsNoTracking()
+            .Where(t => t.ReservationPassenger!.ReservationFlight!.ReservationId == reservationId)
+            .Include(t => t.Checkin!)
+            .ThenInclude(ch => ch.FlightSeat!)
+            .Include(t => t.ReservationPassenger!)
+            .ThenInclude(rp => rp.ReservationFlight!)
+            .ThenInclude(rf => rf.Flight!)
+            .ThenInclude(f => f.Route!)
+            .ThenInclude(r => r.OriginAirport!)
+            .Include(t => t.ReservationPassenger!)
+            .ThenInclude(rp => rp.ReservationFlight!)
+            .ThenInclude(rf => rf.Flight!)
+            .ThenInclude(f => f.Route!)
+            .ThenInclude(r => r.DestinationAirport!)
+            .ToListAsync();
+
+        if (rows.Count == 0)
+            return;
+
+        // Cargar extras (equipaje) por checkin
+        var checkinIds = rows.Where(t => t.Checkin != null).Select(t => t.Checkin!.Id).Distinct().ToList();
+        var baggages = await _ctx.Set<BaggageEntity>()
+            .AsNoTracking()
+            .Where(b => checkinIds.Contains(b.CheckinId))
+            .Include(b => b.BaggageType)
+            .ToListAsync();
+
+        var baggageByCheckin = baggages.GroupBy(b => b.CheckinId).ToDictionary(g => g.Key, g => g.ToList());
+
+        SpectreUi.ModuleHeader("Ticket / Pase de abordar", "Resumen del check-in");
+
+        var tableRows = new List<IReadOnlyList<string>>();
+        foreach (var t in rows.OrderBy(x => x.Id))
+        {
+            if (t.Checkin is null)
+                continue;
+
+            var flight = t.ReservationPassenger?.ReservationFlight?.Flight;
+            var route = flight?.Route;
+            var origin = route?.OriginAirport?.IataCode ?? "-";
+            var dest = route?.DestinationAirport?.IataCode ?? "-";
+            var departAt = flight?.DepartureDate.ToString("yyyy-MM-dd HH:mm") ?? "-";
+            var seatCode = t.Checkin.FlightSeat?.SeatCode ?? "-";
+
+            var extras = baggageByCheckin.TryGetValue(t.Checkin.Id, out var items)
+                ? string.Join(
+                    " | ",
+                    items.Select(x => $"{x.BaggageType?.Name ?? $"Tipo {x.BaggageTypeId}"} {x.WeightKg:0.##}kg")
+                )
+                : "-";
+
+            tableRows.Add(
+                [
+                    t.Code ?? $"TKT-{t.Id}",
+                    flight?.FlightCode ?? flight?.Id.ToString() ?? "-",
+                    $"{origin}-{dest}",
+                    seatCode,
+                    t.Checkin.BoardingPassNumber ?? "-",
+                    departAt,
+                    dest,
+                    extras
+                ]
+            );
+        }
+
+        SpectreUi.ShowTable(
+            "Ticket / Boarding pass",
+            ["Ticket", "Vuelo", "Ruta", "Asiento", "BoardingPass", "Salida", "Destino", "Extras"],
+            tableRows
+        );
     }
 
     private async Task EnsureBillingAddressAsync()
